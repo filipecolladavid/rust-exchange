@@ -1,8 +1,20 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Price(pub u64); // price representation in cents
 
+impl Price {
+    pub fn is_zero(self) -> bool {
+        self == Price(0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Qty(pub u64);
+
+impl Qty {
+    pub fn is_zero(self) -> bool {
+        self == Qty(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OrderId(pub u64);
@@ -59,6 +71,12 @@ pub enum CancelRejectReason {
     AlreadyCancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    InvalidQty,
+    InvalidPrice,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Accepted {
@@ -86,6 +104,11 @@ pub enum Event {
     CancelRejected {
         order_id: OrderId,
         reason: CancelRejectReason,
+    },
+
+    Rejected {
+        user: UserId,
+        reason: RejectReason
     }
 }
 
