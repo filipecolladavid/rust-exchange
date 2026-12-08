@@ -35,7 +35,7 @@ impl Side {
     pub fn opposite(self) -> Side {
         match self {
             Side::Buy => Side::Sell,
-            Side::Sell => Side::Buy
+            Side::Sell => Side::Buy,
         }
     }
 }
@@ -93,9 +93,9 @@ pub enum Event {
         taker_order: OrderId,
         taker_user: UserId,
         price: Price, // the maker's price
-        qty: Qty
+        qty: Qty,
     },
-    
+
     Cancelled {
         order_id: OrderId,
         remaining: Qty,
@@ -108,8 +108,8 @@ pub enum Event {
 
     Rejected {
         user: UserId,
-        reason: RejectReason
-    }
+        reason: RejectReason,
+    },
 }
 
 /// The position of a given event in the symbol's stream
@@ -117,4 +117,10 @@ pub enum Event {
 pub struct SequencedEvent {
     pub seq: u64,
     pub event: Event,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub symbol: Symbol,
+    pub command: Command,
 }
