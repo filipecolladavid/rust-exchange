@@ -83,6 +83,33 @@ impl Gateway {
         }
     }
 
+    /// Startup: registers every symbol that has a `<SYMBOL>.log` in the log directory.
+    /// A missing directory means a first boot. Files that are not valid symbol logs are skipped.
+    pub fn recover_all(&mut self) -> Result<Vec<Symbol>, RegisterError> {
+        let entries = match fs::read_dir(&self.log_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_error(e)),
+        };
+
+        let mut symbols = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(io_error)?.path();
+            if path.extension().is_some_and(|ext| ext == "log")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && is_safe_file_name(stem)
+            {
+                symbols.push(Symbol(stem.to_string()));
+            }
+        }
+        symbols.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for symbol in &symbols {
+            self.register_symbol(symbol.clone())?;
+        }
+        Ok(symbols)
+    }
+
     pub fn route(&self, request: Request) -> Result<(), RouteError> {
         let engine = self
             .engines
@@ -123,7 +150,7 @@ mod tests {
         Event::{self},
         OrderId, Price, Qty, Side, UserId,
     };
-    use std::time::Duration;
+    use std::{fs::File, time::Duration};
 
     fn sym(name: &str) -> Symbol {
         Symbol(name.into())
@@ -341,6 +368,60 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        gateway.shutdown();
+    }
+
+    #[test]
+    fn recover_all_brings_back_every_symbol() {
+        let (dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
+
+        let first = request("AAPL", "user_1", Side::Buy, 1500, 10);
+        let second = request("GOOG", "user_1", Side::Buy, 1500, 10);
+
+        gateway.route(first).unwrap();
+        gateway.route(second).unwrap();
+
+        gateway.shutdown();
+
+        let mut gateway = Gateway::new(dir.path().to_path_buf());
+        let result = gateway.recover_all().unwrap();
+
+        assert_eq!(result, [sym("AAPL"), sym("GOOG")]);
+
+        // The books came back too: a crossing sell trades against the recovered buy
+        gateway
+            .route(request("AAPL", "user_2", Side::Sell, 1500, 10))
+            .unwrap();
+        let events = recv(&gateway, "AAPL", 2);
+        assert_eq!(events[0].seq, 2);
+        assert_eq!(events[1].seq, 3);
+        assert!(matches!(events[1].event, Event::Trade { .. }));
+
+        gateway.shutdown();
+    }
+
+    #[test]
+    fn recover_all_on_a_missing_directory_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+
+        let mut gateway = Gateway::new(missing.clone());
+
+        assert_eq!(gateway.recover_all(), Ok(vec![]));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn recover_all_ignores_files_that_are_not_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        File::create(dir.path().join("notes.txt")).unwrap();
+        File::create(dir.path().join("my notes.log")).unwrap();
+        File::create(dir.path().join("AAPL.log")).unwrap();
+
+        let mut gateway = Gateway::new(dir.path().to_path_buf());
+
+        assert_eq!(gateway.recover_all(), Ok(vec![sym("AAPL")]));
 
         gateway.shutdown();
     }

@@ -100,3 +100,50 @@ fn an_unsafe_symbol_is_refused_and_writes_nothing() {
     assert!(!logs.exists());
     gateway.shutdown();
 }
+
+#[test]
+fn a_fresh_gateway_recovers_everything_on_startup() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut first = Gateway::new(dir.path().to_path_buf());
+    first.register_symbol(Symbol("AAPL".into())).unwrap();
+    first.register_symbol(Symbol("GOOG".into())).unwrap();
+    first
+        .route(request("AAPL", "user_1", Side::Buy, 1500, 10))
+        .unwrap();
+    first
+        .route(request("GOOG", "user_1", Side::Sell, 2800, 5))
+        .unwrap();
+    first.shutdown();
+
+    // No register_symbol calls: the gateway finds the symbols in the log directory
+    let mut second = Gateway::new(dir.path().to_path_buf());
+    let recovered = second.recover_all().unwrap();
+    assert_eq!(
+        recovered,
+        vec![Symbol("AAPL".into()), Symbol("GOOG".into())]
+    );
+
+    second
+        .route(request("AAPL", "user_2", Side::Sell, 1500, 10))
+        .unwrap();
+    let aapl = recv(&second, "AAPL", 2);
+    assert_eq!(seqs(&aapl), vec![2, 3]);
+    assert!(matches!(
+        aapl[1].event,
+        Event::Trade {
+            maker_order: OrderId(1),
+            taker_order: OrderId(2),
+            ..
+        }
+    ));
+
+    second
+        .route(request("GOOG", "user_2", Side::Buy, 2800, 5))
+        .unwrap();
+    let goog = recv(&second, "GOOG", 2);
+    assert_eq!(seqs(&goog), vec![2, 3]);
+    assert!(matches!(goog[1].event, Event::Trade { .. }));
+
+    second.shutdown();
+}
