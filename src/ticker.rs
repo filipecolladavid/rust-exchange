@@ -62,7 +62,8 @@ mod tests {
     use std::sync::mpsc::{self};
 
     use crate::{
-        ticker::{Stats, Ticker}, types::{Price, PublicTrade, Qty, Symbol},
+        ticker::{Stats, Ticker},
+        types::{Price, PublicTrade, Qty, Symbol},
     };
 
     fn trade(symbol: &str, seq: u64, price: u64, qty: u64) -> PublicTrade {
@@ -86,13 +87,29 @@ mod tests {
             trade("AAPL", 7, 1505, 3),
         ];
 
-        for t in trades { tx.send(t).unwrap(); }
+        for t in trades {
+            tx.send(t).unwrap();
+        }
 
         drop(tx);
 
         let stats = ticker.stop();
 
-        assert_eq!(stats[&Symbol("AAPL".into())], Stats { last_price: Price(1505), volume: 18, trades: 3 });
-        assert_eq!(stats[&Symbol("GOOG".into())], Stats { last_price: Price(2800), volume: 2, trades: 1 });
+        assert_eq!(
+            stats[&Symbol("AAPL".into())],
+            Stats {
+                last_price: Price(1505),
+                volume: 18,
+                trades: 3
+            }
+        );
+        assert_eq!(
+            stats[&Symbol("GOOG".into())],
+            Stats {
+                last_price: Price(2800),
+                volume: 2,
+                trades: 1
+            }
+        );
     }
 }

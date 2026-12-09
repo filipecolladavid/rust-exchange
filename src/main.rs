@@ -2,11 +2,13 @@ use std::{
     env,
     io::{self, BufRead},
     sync::mpsc::Receiver,
+    thread,
     time::Duration,
 };
 
 use rust_exchange::{
     gateway::Gateway,
+    ticker::Ticker,
     types::{Command, OrderId, Price, Qty, Request, SequencedEvent, Side, Symbol, UserId},
 };
 
@@ -57,8 +59,12 @@ fn print_events(symbol: &Symbol, events: &Receiver<SequencedEvent>) {
 }
 
 fn main() {
-    // Usage: rust-exchange <log_dir> [SYMBOL...]
-    let mut args = env::args().skip(1);
+    // Usage: rust-exchange <log_dir> [--live] [SYMBOL...]
+    // --live: no per-command events, only the public trades as they happen
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let live = args.iter().any(|a| a == "--live");
+    args.retain(|a| a != "--live");
+    let mut args = args.into_iter();
     let dir = args.next().unwrap_or_else(|| "data".into());
     let wanted: Vec<Symbol> = args.map(Symbol).collect();
 
@@ -83,6 +89,19 @@ fn main() {
         }
     }
 
+    let ticker = Ticker::start(gateway.subscribe());
+    let tape = live.then(|| {
+        let feed = gateway.subscribe();
+        thread::spawn(move || {
+            for t in feed {
+                println!(
+                    "{:<6} {:>6} x {:<4} #{}",
+                    t.symbol.0, t.price.0, t.qty.0, t.seq
+                );
+            }
+        })
+    });
+
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -99,12 +118,32 @@ fn main() {
 
         let symbol = request.symbol.clone();
         match gateway.route(request) {
-            Ok(()) => print_events(&symbol, gateway.events(symbol.clone()).unwrap()),
+            Ok(()) => {
+                let events = gateway.events(symbol.clone()).unwrap();
+                if live {
+                    // Nobody reads the events in live mode, but the channel must not pile up
+                    events.try_iter().for_each(drop);
+                } else {
+                    print_events(&symbol, events);
+                }
+            }
             Err(e) => println!("error: {e:?} {}", symbol.0),
         }
     }
 
     gateway.shutdown();
+    if let Some(tape) = tape {
+        let _ = tape.join();
+    }
+
+    let mut stats: Vec<_> = ticker.stop().into_iter().collect();
+    stats.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    for (symbol, s) in stats {
+        println!(
+            "{} last {} volume {} trades {}",
+            symbol.0, s.last_price.0, s.volume, s.trades
+        );
+    }
 }
 
 #[cfg(test)]

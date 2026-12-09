@@ -7,7 +7,7 @@ Based on this explanation: [Youtube Video](https://www.youtube.com/watch?v=b1e4t
 Requires a recent Rust toolchain (edition 2024).
 
 ```sh
-cargo run -- <log_dir> [SYMBOL...]
+cargo run -- <log_dir> [--live] [SYMBOL...]
 ```
 
 - `<log_dir>` is where each symbol's command log (`<SYMBOL>.log`) lives. It defaults to `data`.
@@ -39,6 +39,24 @@ AAPL #3 Trade { maker_order: OrderId(1), maker_user: UserId("alice"), taker_orde
 ```
 
 Run it without piping to type commands by hand, and press Ctrl-D to stop. Killing the process at any point is safe: the commands are logged before they are handled, so the next run recovers from the log.
+
+### Live ticker
+
+`--live` stops the per-command events (they contain user names) and prints only the public trades as they happen: symbol, price, quantity and the symbol's `seq`, with no users. When the input ends, one summary line per symbol is printed (last price, volume, number of trades).
+
+```
+AAPL     1492 x 19   #3
+MSFT     4202 x 3    #7
+```
+
+### Scripts
+
+```sh
+scripts/session.sh                   # a scripted session, a restart, then a second session on the same logs
+scripts/random_trades.sh [log_dir]   # random orders forever, shown on the live ticker (Ctrl-C to stop)
+```
+
+`random_trades.sh` takes `RATE` (seconds between orders, default `0.05`) and `COUNT` (stop after that many orders, default forever). It logs to `data/` by default. Run it again after Ctrl-C and the exchange recovers where it stopped.
 
 ```sh
 cargo test    # unit tests, plus tests/ (restart recovery and the command line)
