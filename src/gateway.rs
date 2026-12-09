@@ -2,14 +2,17 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fs, io,
     path::PathBuf,
-    sync::mpsc::{Receiver, Sender},
-    thread::JoinHandle,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::{self, JoinHandle},
 };
 
 use crate::{
     engine::Engine,
     log::CommandLog,
-    types::{Command, Request, SequencedEvent, Symbol},
+    types::{Command, PublicTrade, Request, SequencedEvent, Symbol},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +36,9 @@ struct EngineHandle {
 
 pub struct Gateway {
     engines: HashMap<Symbol, EngineHandle>,
+    feed: Sender<PublicTrade>,
+    subscribers: Arc<Mutex<Vec<Sender<PublicTrade>>>>,
+    feed_thread: JoinHandle<()>,
     log_dir: PathBuf,
 }
 
@@ -51,36 +57,30 @@ fn io_error(e: io::Error) -> RegisterError {
 
 impl Gateway {
     pub fn new(log_dir: PathBuf) -> Self {
+        let (feed, feed_rx) = mpsc::channel::<PublicTrade>();
+        let subscribers = Arc::new(Mutex::new(Vec::<Sender<PublicTrade>>::new()));
+        let shared = Arc::clone(&subscribers);
+        let feed_thread = thread::spawn(move || {
+            for trade in feed_rx {
+                shared
+                    .lock()
+                    .unwrap()
+                    .retain(|s| s.send(trade.clone()).is_ok())
+            }
+        });
         Self {
             engines: HashMap::new(),
+            feed,
+            subscribers,
+            feed_thread,
             log_dir,
         }
     }
 
-    /// Registering a new symbol
-    /// Opens the symbol's log, rebuilds its book from it and starts its engine
-    pub fn register_symbol(&mut self, symbol: Symbol) -> Result<(), RegisterError> {
-        if !is_safe_file_name(&symbol.0) {
-            return Err(RegisterError::InvalidSymbol);
-        }
-
-        match self.engines.entry(symbol.clone()) {
-            Entry::Occupied(_) => Err(RegisterError::AlreadyRegistered),
-            Entry::Vacant(slot) => {
-                fs::create_dir_all(&self.log_dir).map_err(io_error)?;
-                let log = CommandLog::open(self.log_dir.join(format!("{}.log", symbol.0)))
-                    .map_err(io_error)?;
-                let engine = Engine::recover(symbol, log).map_err(io_error)?;
-
-                let (inbox, events, thread) = engine.start();
-                slot.insert(EngineHandle {
-                    inbox,
-                    events,
-                    thread,
-                });
-                Ok(())
-            }
-        }
+    pub fn subscribe(&self) -> Receiver<PublicTrade> {
+        let (tx, rx) = mpsc::channel();
+        self.subscribers.lock().unwrap().push(tx);
+        rx
     }
 
     /// Startup: registers every symbol that has a `<SYMBOL>.log` in the log directory.
@@ -110,6 +110,34 @@ impl Gateway {
         Ok(symbols)
     }
 
+    /// Registering a new symbol
+    /// Opens the symbol's log, rebuilds its book from it and starts its engine
+    pub fn register_symbol(&mut self, symbol: Symbol) -> Result<(), RegisterError> {
+        if !is_safe_file_name(&symbol.0) {
+            return Err(RegisterError::InvalidSymbol);
+        }
+
+        match self.engines.entry(symbol.clone()) {
+            Entry::Occupied(_) => Err(RegisterError::AlreadyRegistered),
+            Entry::Vacant(slot) => {
+                fs::create_dir_all(&self.log_dir).map_err(io_error)?;
+                let log = CommandLog::open(self.log_dir.join(format!("{}.log", symbol.0)))
+                    .map_err(io_error)?;
+                let engine = Engine::recover(symbol, log)
+                    .map_err(io_error)?
+                    .with_broadcast(self.feed.clone());
+
+                let (inbox, events, thread) = engine.start();
+                slot.insert(EngineHandle {
+                    inbox,
+                    events,
+                    thread,
+                });
+                Ok(())
+            }
+        }
+    }
+
     pub fn route(&self, request: Request) -> Result<(), RouteError> {
         let engine = self
             .engines
@@ -137,8 +165,12 @@ impl Gateway {
 
             drop(inbox);
             let _ = thread.join();
+
             remaining.insert(symbol, events.try_iter().collect());
         }
+        drop(self.feed);
+        let _ = self.feed_thread.join();
+
         remaining
     }
 }
@@ -422,6 +454,69 @@ mod tests {
         let mut gateway = Gateway::new(dir.path().to_path_buf());
 
         assert_eq!(gateway.recover_all(), Ok(vec![sym("AAPL")]));
+
+        gateway.shutdown();
+    }
+
+    fn public_trade(symbol: &str, seq: u64, price: u64, qty: u64) -> PublicTrade {
+        PublicTrade {
+            symbol: sym(symbol),
+            seq,
+            price: Price(price),
+            qty: Qty(qty),
+        }
+    }
+
+    #[test]
+    fn every_subscriber_receives_the_trades() {
+        let (_dir, gateway) = gateway_with(&["AAPL"]);
+        let first = gateway.subscribe();
+        let second = gateway.subscribe();
+
+        gateway
+            .route(request("AAPL", "user_1", Side::Buy, 1500, 10))
+            .unwrap();
+        gateway
+            .route(request("AAPL", "user_2", Side::Sell, 1500, 10))
+            .unwrap();
+
+        let expected = public_trade("AAPL", 3, 1500, 10);
+        assert_eq!(
+            first.recv_timeout(Duration::from_secs(2)),
+            Ok(expected.clone())
+        );
+        assert_eq!(second.recv_timeout(Duration::from_secs(2)), Ok(expected));
+
+        gateway.shutdown();
+    }
+
+    #[test]
+    fn the_feed_merges_all_symbols() {
+        let (_dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
+        let feed = gateway.subscribe();
+
+        for symbol in ["AAPL", "GOOG"] {
+            gateway
+                .route(request(symbol, "user_1", Side::Buy, 1500, 10))
+                .unwrap();
+            gateway
+                .route(request(symbol, "user_2", Side::Sell, 1500, 10))
+                .unwrap();
+        }
+
+        // The order across symbols is not defined
+        let mut trades: Vec<PublicTrade> = (0..2)
+            .map(|_| feed.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        trades.sort_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
+
+        assert_eq!(
+            trades,
+            vec![
+                public_trade("AAPL", 3, 1500, 10),
+                public_trade("GOOG", 3, 1500, 10)
+            ]
+        );
 
         gateway.shutdown();
     }

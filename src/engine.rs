@@ -7,7 +7,7 @@ use std::{
 use crate::{
     book::OrderBook,
     log::CommandLog,
-    types::{Command, SequencedEvent, Symbol},
+    types::{Command, PublicTrade, SequencedEvent, Symbol},
 };
 
 pub struct Engine {
@@ -15,6 +15,7 @@ pub struct Engine {
     book: OrderBook,
     seq: u64,
     log: CommandLog,
+    broadcast: Option<Sender<PublicTrade>>,
 }
 
 impl Engine {
@@ -24,7 +25,13 @@ impl Engine {
             book: OrderBook::new(),
             seq: 0,
             log,
+            broadcast: None,
         }
+    }
+
+    pub fn with_broadcast(mut self, feed: Sender<PublicTrade>) -> Self {
+        self.broadcast = Some(feed);
+        self
     }
 
     pub fn handle(&mut self, cmd: Command) -> Vec<SequencedEvent> {
@@ -62,6 +69,11 @@ impl Engine {
             };
 
             for event in events {
+                if let (Some(feed), Some(trade)) =
+                    (&self.broadcast, PublicTrade::new(&self.symbol, &event))
+                {
+                    let _ = feed.send(trade);
+                }
                 if outbox.send(event).is_err() {
                     return self;
                 }
@@ -494,5 +506,79 @@ mod tests {
         let (_dir, recovered) = recovered_engine_until(&script(), 3);
 
         assert_eq!(recovered.log.read_all().unwrap().len(), script().len());
+    }
+
+    // Live feed
+
+    /// Runs the commands through a started engine that publishes to a feed.
+    /// Returns everything the engine answered and everything it published.
+    fn run_with_feed(commands: &[Command]) -> (Vec<SequencedEvent>, Vec<PublicTrade>) {
+        let (_dir, engine) = engine();
+        let (feed_tx, feed_rx) = mpsc::channel();
+        let (tx, rx, handle) = engine.with_broadcast(feed_tx).start();
+
+        for cmd in commands {
+            tx.send(cmd.clone()).unwrap();
+        }
+        drop(tx);
+
+        let events: Vec<SequencedEvent> = rx.iter().collect();
+        handle.join().unwrap();
+
+        (events, feed_rx.try_iter().collect())
+    }
+
+    #[test]
+    fn a_trade_is_published_to_the_feed() {
+        let (_events, published) = run_with_feed(&[
+            place("user_1", Side::Buy, 1500, 10),
+            place("user_2", Side::Sell, 1500, 10),
+        ]);
+
+        assert_eq!(
+            published,
+            vec![PublicTrade {
+                symbol: Symbol("SYMB".into()),
+                seq: 3,
+                price: Price(1500),
+                qty: Qty(10),
+            }]
+        );
+    }
+
+    #[test]
+    fn nothing_is_published_without_a_trade() {
+        let (events, published) = run_with_feed(&[
+            place("user_1", Side::Buy, 1500, 10),
+            place("user_1", Side::Buy, 1500, 0),
+            cancel("user_1", 1),
+            cancel("user_1", 99),
+        ]);
+
+        assert_eq!(events.len(), 4);
+        assert!(published.is_empty());
+    }
+
+    #[test]
+    fn recovery_publishes_nothing_but_live_trades_after_it_do() {
+        let (_dir, recovered) = recovered_engine(&script());
+        let seq_after_recovery = recovered.seq;
+        let (feed_tx, feed_rx) = mpsc::channel();
+
+        let recovered = recovered.with_broadcast(feed_tx);
+
+        // The script contains trades, but replaying them must not publish them again
+        assert!(feed_rx.try_recv().is_err());
+
+        let (tx, rx, handle) = recovered.start();
+        tx.send(place("user_8", Side::Buy, 2000, 1)).unwrap();
+        drop(tx);
+        let _events: Vec<SequencedEvent> = rx.iter().collect();
+        handle.join().unwrap();
+
+        let published: Vec<PublicTrade> = feed_rx.try_iter().collect();
+        assert_eq!(published.len(), 1);
+        // Accepted + Trade, so the trade is the second new event
+        assert_eq!(published[0].seq, seq_after_recovery + 2);
     }
 }

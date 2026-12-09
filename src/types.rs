@@ -51,6 +51,28 @@ pub struct Order {
     pub qty: Qty,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicTrade {
+    pub symbol: Symbol,
+    pub seq: u64,
+    pub price: Price,
+    pub qty: Qty,
+}
+
+impl PublicTrade {
+    pub fn new(symbol: &Symbol, e: &SequencedEvent) -> Option<PublicTrade> {
+        match e.event {
+            Event::Trade { price, qty, .. } => Some(Self {
+                symbol: symbol.clone(),
+                seq: e.seq,
+                price,
+                qty,
+            }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Place {
@@ -182,5 +204,68 @@ mod tests {
         let json = serde_json::to_string(&cancel()).unwrap();
 
         assert_eq!(json, r#"{"Cancel":{"user":"random_user","order_id":7}}"#);
+    }
+
+    fn sequenced(seq: u64, event: Event) -> SequencedEvent {
+        SequencedEvent { seq, event }
+    }
+
+    fn trade_event() -> Event {
+        Event::Trade {
+            maker_order: OrderId(1),
+            maker_user: UserId("alice".into()),
+            taker_order: OrderId(2),
+            taker_user: UserId("bob".into()),
+            price: Price(1500),
+            qty: Qty(10),
+        }
+    }
+
+    #[test]
+    fn a_trade_becomes_a_public_trade() {
+        let aapl = Symbol("AAPL".into());
+
+        assert_eq!(
+            PublicTrade::new(&aapl, &sequenced(3, trade_event())),
+            Some(PublicTrade {
+                symbol: aapl,
+                seq: 3,
+                price: Price(1500),
+                qty: Qty(10),
+            })
+        );
+    }
+
+    #[test]
+    fn only_trades_are_public() {
+        let private = [
+            Event::Accepted {
+                order_id: OrderId(1),
+                user: UserId("alice".into()),
+                side: Side::Buy,
+                price: Price(1500),
+                qty: Qty(10),
+            },
+            Event::Cancelled {
+                order_id: OrderId(1),
+                remaining: Qty(10),
+            },
+            Event::CancelRejected {
+                order_id: OrderId(9),
+                reason: CancelRejectReason::UnknownOrder,
+            },
+            Event::Rejected {
+                user: UserId("alice".into()),
+                reason: RejectReason::InvalidQty,
+            },
+        ];
+
+        for event in private {
+            assert_eq!(
+                PublicTrade::new(&Symbol("AAPL".into()), &sequenced(1, event.clone())),
+                None,
+                "{event:?} should not be published"
+            );
+        }
     }
 }
