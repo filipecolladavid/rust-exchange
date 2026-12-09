@@ -1,17 +1,22 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
+    fs, io,
+    path::PathBuf,
     sync::mpsc::{Receiver, Sender},
     thread::JoinHandle,
 };
 
 use crate::{
     engine::Engine,
+    log::CommandLog,
     types::{Command, Request, SequencedEvent, Symbol},
 };
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegisterError {
     AlreadyRegistered,
+    InvalidSymbol,
+    Io(io::ErrorKind),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,27 +28,51 @@ pub enum RouteError {
 struct EngineHandle {
     inbox: Sender<Command>,
     events: Receiver<SequencedEvent>,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<Engine>,
 }
 
 pub struct Gateway {
     engines: HashMap<Symbol, EngineHandle>,
+    log_dir: PathBuf,
+}
+
+/// The symbol becomes part of a file name, so it must not be able to escape the log directory
+fn is_safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && name.chars().any(|c| c != '.')
+}
+
+fn io_error(e: io::Error) -> RegisterError {
+    RegisterError::Io(e.kind())
 }
 
 impl Gateway {
-    pub fn new() -> Self {
+    pub fn new(log_dir: PathBuf) -> Self {
         Self {
             engines: HashMap::new(),
+            log_dir,
         }
     }
 
     /// Registering a new symbol
-    /// Creates a new Engine for a new Symbol
+    /// Opens the symbol's log, rebuilds its book from it and starts its engine
     pub fn register_symbol(&mut self, symbol: Symbol) -> Result<(), RegisterError> {
+        if !is_safe_file_name(&symbol.0) {
+            return Err(RegisterError::InvalidSymbol);
+        }
+
         match self.engines.entry(symbol.clone()) {
             Entry::Occupied(_) => Err(RegisterError::AlreadyRegistered),
             Entry::Vacant(slot) => {
-                let (inbox, events, thread) = Engine::spawn(symbol);
+                fs::create_dir_all(&self.log_dir).map_err(io_error)?;
+                let log = CommandLog::open(self.log_dir.join(format!("{}.log", symbol.0)))
+                    .map_err(io_error)?;
+                let engine = Engine::recover(symbol, log).map_err(io_error)?;
+
+                let (inbox, events, thread) = engine.start();
                 slot.insert(EngineHandle {
                     inbox,
                     events,
@@ -112,12 +141,14 @@ mod tests {
         }
     }
 
-    fn gateway_with(symbols: &[&str]) -> Gateway {
-        let mut gateway = Gateway::new();
+    /// The temp directory is returned too: it must outlive the gateway, or the logs disappear
+    fn gateway_with(symbols: &[&str]) -> (tempfile::TempDir, Gateway) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gateway = Gateway::new(dir.path().to_path_buf());
         for symbol in symbols {
             gateway.register_symbol(sym(symbol)).unwrap();
         }
-        gateway
+        (dir, gateway)
     }
 
     fn recv(gateway: &Gateway, symbol: &str, count: usize) -> Vec<SequencedEvent> {
@@ -133,7 +164,7 @@ mod tests {
 
     #[test]
     fn routes_to_the_right_engine() {
-        let gateway = gateway_with(&["AAPL", "GOOG"]);
+        let (_dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
 
         gateway
             .route(request("AAPL", "user_1", Side::Buy, 1500, 10))
@@ -158,7 +189,7 @@ mod tests {
 
     #[test]
     fn symbols_have_independent_seq() {
-        let gateway = gateway_with(&["AAPL", "GOOG"]);
+        let (_dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
 
         gateway
             .route(request("AAPL", "user_1", Side::Buy, 1500, 10))
@@ -178,7 +209,7 @@ mod tests {
 
     #[test]
     fn same_symbol_keeps_arrival_order() {
-        let gateway = gateway_with(&["AAPL"]);
+        let (_dir, gateway) = gateway_with(&["AAPL"]);
 
         gateway
             .route(request("AAPL", "user_1", Side::Buy, 1500, 10))
@@ -212,7 +243,7 @@ mod tests {
 
     #[test]
     fn unknown_symbol_is_rejected() {
-        let gateway = gateway_with(&["AAPL", "GOOG"]);
+        let (_dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
         let result = gateway.route(request("UNKN", "user_1", Side::Buy, 1500, 10));
 
         assert_eq!(result, Err(RouteError::UnknownSymbol));
@@ -223,7 +254,7 @@ mod tests {
 
     #[test]
     fn registering_twice_is_rejected_and_keeps_the_book() {
-        let mut gateway = gateway_with(&["AAPL"]);
+        let (_dir, mut gateway) = gateway_with(&["AAPL"]);
 
         gateway
             .route(request("AAPL", "user_1", Side::Buy, 1500, 10))
@@ -248,7 +279,7 @@ mod tests {
 
     #[test]
     fn shutdown_drains_pending_commands() {
-        let gateway = gateway_with(&["AAPL", "GOOG"]);
+        let (_dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
 
         for price in 1500..1550 {
             gateway
@@ -263,5 +294,54 @@ mod tests {
         let remaining = gateway.shutdown();
         assert_eq!(seqs(&remaining[&sym("AAPL")]), (1..=50).collect::<Vec<_>>());
         assert_eq!(seqs(&remaining[&sym("GOOG")]), (1..=50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn registering_creates_a_log_file_per_symbol() {
+        let (dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
+
+        assert!(dir.path().join("AAPL.log").exists());
+        assert!(dir.path().join("GOOG.log").exists());
+
+        gateway.shutdown();
+    }
+
+    #[test]
+    fn routed_commands_end_up_in_the_symbols_log() {
+        let (dir, gateway) = gateway_with(&["AAPL", "GOOG"]);
+
+        let first = request("AAPL", "user_1", Side::Buy, 1500, 10);
+        let second = request("AAPL", "user_2", Side::Sell, 1500, 4);
+        let other = request("GOOG", "user_1", Side::Buy, 900, 5);
+        gateway.route(first.clone()).unwrap();
+        gateway.route(second.clone()).unwrap();
+        gateway.route(other.clone()).unwrap();
+
+        // Shutdown waits for the engine threads, so every command has been logged by then
+        gateway.shutdown();
+
+        let aapl = CommandLog::open(dir.path().join("AAPL.log")).unwrap();
+        assert_eq!(
+            aapl.read_all().unwrap(),
+            vec![(1, first.command), (2, second.command)]
+        );
+        let goog = CommandLog::open(dir.path().join("GOOG.log")).unwrap();
+        assert_eq!(goog.read_all().unwrap(), vec![(1, other.command)]);
+    }
+
+    #[test]
+    fn symbols_that_could_escape_the_log_directory_are_rejected() {
+        let (dir, mut gateway) = gateway_with(&[]);
+
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b"] {
+            assert_eq!(
+                gateway.register_symbol(sym(bad)),
+                Err(RegisterError::InvalidSymbol),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        gateway.shutdown();
     }
 }

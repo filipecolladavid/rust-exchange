@@ -10,6 +10,9 @@ pub struct CommandLog {
     path: PathBuf,
     file: File,
     len: u64,
+    /// Test-only switch that makes every `append` fail, to exercise the write-ahead rule
+    #[cfg(test)]
+    pub(crate) fail_appends: bool,
 }
 
 impl CommandLog {
@@ -49,10 +52,17 @@ impl CommandLog {
             path,
             file,
             len: count,
+            #[cfg(test)]
+            fail_appends: false,
         })
     }
 
     pub fn append(&mut self, cmd: &Command) -> io::Result<u64> {
+        #[cfg(test)]
+        if self.fail_appends {
+            return Err(io::Error::other("disk full"));
+        }
+
         let mut line = serde_json::to_string(cmd)?;
         line.push('\n');
         self.file.write_all(line.as_bytes())?;
