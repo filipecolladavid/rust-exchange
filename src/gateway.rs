@@ -90,12 +90,10 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::
-        types::{
-            Event::{self},
-            OrderId, Price, Qty, Side, UserId,
-        }
-    ;
+    use crate::types::{
+        Event::{self},
+        OrderId, Price, Qty, Side, UserId,
+    };
     use std::time::Duration;
 
     fn sym(name: &str) -> Symbol {

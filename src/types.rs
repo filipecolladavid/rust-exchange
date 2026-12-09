@@ -1,4 +1,6 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Price(pub u64); // price representation in cents
 
 impl Price {
@@ -7,7 +9,7 @@ impl Price {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Qty(pub u64);
 
 impl Qty {
@@ -16,16 +18,16 @@ impl Qty {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OrderId(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UserId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Symbol(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {
     Buy,
     Sell,
@@ -49,7 +51,7 @@ pub struct Order {
     pub qty: Qty,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Place {
         user: UserId,
@@ -123,4 +125,62 @@ pub struct SequencedEvent {
 pub struct Request {
     pub symbol: Symbol,
     pub command: Command,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place() -> Command {
+        Command::Place {
+            user: UserId("random_user".into()),
+            side: Side::Buy,
+            price: Price(1500),
+            qty: Qty(10),
+        }
+    }
+
+    fn cancel() -> Command {
+        Command::Cancel {
+            user: UserId("random_user".into()),
+            order_id: OrderId(7),
+        }
+    }
+
+    #[test]
+    fn place_round_trips_through_json() {
+        let cmd = place();
+
+        let json = serde_json::to_string(&cmd).unwrap();
+        let back: Command = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(cmd, back);
+    }
+
+    #[test]
+    fn cancel_round_trips_through_json() {
+        let cmd = cancel();
+
+        let json = serde_json::to_string(&cmd).unwrap();
+        let back: Command = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(cmd, back);
+    }
+
+    #[test]
+    fn place_json_format_is_stable() {
+        let json = serde_json::to_string(&place()).unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"Place":{"user":"random_user","side":"Buy","price":1500,"qty":10}}"#
+        );
+    }
+
+    #[test]
+    fn cancel_json_format_is_stable() {
+        let json = serde_json::to_string(&cancel()).unwrap();
+
+        assert_eq!(json, r#"{"Cancel":{"user":"random_user","order_id":7}}"#);
+    }
 }
