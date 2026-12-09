@@ -2,6 +2,48 @@
 The goal of this project is to simulate a Stock Exchange in Rust.  
 Based on this explanation: [Youtube Video](https://www.youtube.com/watch?v=b1e4t2k2KJY)
 
+## Running it
+
+Requires a recent Rust toolchain (edition 2024).
+
+```sh
+cargo run -- <log_dir> [SYMBOL...]
+```
+
+- `<log_dir>` is where each symbol's command log (`<SYMBOL>.log`) lives. It defaults to `data`.
+- `SYMBOL...` are the symbols to register. Symbols that already have a log in `<log_dir>` are recovered automatically, even if they are not listed.
+- Commands are read from stdin, one per line. A command for a symbol that is not registered is rejected with `UnknownSymbol`.
+
+| Command | Format |
+|---|---|
+| Place an order | `SYMBOL buy\|sell PRICE QTY USER` |
+| Cancel an order | `SYMBOL cancel ORDER_ID USER` |
+
+`PRICE` is in ticks (33.30 is `3330`). Every command prints the events it produced, as `SYMBOL #seq Event`.
+
+```sh
+$ printf 'AAPL buy 1500 10 alice\n' | cargo run -q -- /tmp/exchange AAPL GOOG
+fresh start
+registered: AAPL
+registered: GOOG
+AAPL #1 Accepted { order_id: OrderId(1), user: UserId("alice"), side: Buy, price: Price(1500), qty: Qty(10) }
+```
+
+To see the restart recovery, run it again on the same `<log_dir>`. The books and the sequence numbers continue where the previous run stopped:
+
+```sh
+$ printf 'AAPL sell 1500 10 bob\n' | cargo run -q -- /tmp/exchange AAPL GOOG
+recovered: AAPL, GOOG
+AAPL #2 Accepted { order_id: OrderId(2), user: UserId("bob"), side: Sell, price: Price(1500), qty: Qty(10) }
+AAPL #3 Trade { maker_order: OrderId(1), maker_user: UserId("alice"), taker_order: OrderId(2), taker_user: UserId("bob"), price: Price(1500), qty: Qty(10) }
+```
+
+Run it without piping to type commands by hand, and press Ctrl-D to stop. Killing the process at any point is safe: the commands are logged before they are handled, so the next run recovers from the log.
+
+```sh
+cargo test    # unit tests, plus tests/ (restart recovery and the command line)
+```
+
 ## Design
 
 ```mermaid
